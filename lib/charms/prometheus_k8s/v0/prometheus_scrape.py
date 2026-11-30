@@ -1059,7 +1059,9 @@ class MetricsEndpointConsumer(Object):
         """
         scrape_jobs = []
 
-        for relation in self._charm.model.relations[self._relation_name]:
+        # Sort relations so that the order of the returned jobs is stable across hooks.
+        relations = sorted(self._charm.model.relations[self._relation_name], key=lambda r: r.id)
+        for relation in relations:
             static_scrape_jobs = self._static_scrape_config(relation)
             if static_scrape_jobs:
                 # Duplicate job names will cause validate_scrape_jobs to fail.
@@ -1333,10 +1335,13 @@ class MetricsEndpointConsumer(Object):
             A dict mapping each unit name to a ``(address, path, fqdn)`` tuple. The
             ``fqdn`` element may be an empty string when the FQDN is not known. When
             present, it may either be distinct from, or equal to ``address``. For
-            example, when the unit address itself is already a hostname.
+            example, when the unit address itself is already a hostname. Units are
+            iterated in name order, so the returned dict is ordered deterministically.
         """
         hosts = {}
-        for unit in relation.units:
+        # `relation.units` is a set whose iteration order varies between hook invocations;
+        # sort it so that the generated scrape jobs are stable.
+        for unit in sorted(relation.units, key=lambda u: u.name):
             if not (unit_databag := relation.data.get(unit)):
                 continue
 
