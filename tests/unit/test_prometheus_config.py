@@ -1,6 +1,7 @@
 # Copyright 2020 Canonical Ltd.
 # See LICENSE file for licensing details.
 
+import itertools
 import logging
 import unittest
 import uuid
@@ -409,6 +410,61 @@ class TestNonWildcardExpansionWithTopology(unittest.TestCase):
         self.assertEqual(job["job_name"], "job-0")
         self.assertEqual(job["metrics_path"], "/model-unit-0/metrics")
         self.assertEqual(job["static_configs"][0]["labels"]["juju_unit"], "unit/0")
+
+    def test_non_wildcard_target_on_address_shared_by_several_units_has_no_juju_unit_label(self):
+        # GIVEN several units publishing the same address (e.g. a provider using an
+        # ingress or k8s service URL as external_url)
+        units = ["unit/0", "unit/1", "unit/2"]
+        # AND a job targeting that shared address
+        jobs = jobs_factory(["app.example.com:3200"])
+
+        expanded_per_ordering = []
+        for ordering in itertools.permutations(units):
+            hosts: dict[str, tuple[str, str, str]] = dict.fromkeys(
+                ordering, ("app.example.com", "", "")
+            )
+
+            # WHEN the jobs are processed
+            expanded = PrometheusConfig.expand_wildcard_targets_into_individual_jobs(
+                jobs, hosts, self.topology
+            )
+
+            # THEN the target is not attributed to any unit: a single job without juju_unit
+            self.assertEqual(len(expanded), 1)
+            job = expanded[0]
+            self.assertEqual(job["job_name"], "job")
+            self.assertNotIn("juju_unit", job["static_configs"][0]["labels"])
+            self.assertEqual(job["relabel_configs"], [PrometheusConfig.topology_relabel_config])
+            expanded_per_ordering.append(expanded)
+
+        # AND the result does not depend on the order of the units
+        for expanded in expanded_per_ordering[1:]:
+            self.assertEqual(expanded, expanded_per_ordering[0])
+
+    def test_non_wildcard_targets_on_distinct_unit_addresses_still_get_juju_unit_label(self):
+        # GIVEN units publishing distinct addresses
+        hosts = {
+            "unit/0": ("10.10.10.10", "", ""),
+            "unit/1": ("11.11.11.11", "", ""),
+        }
+        # AND a job targeting each of them, plus a shared/external address
+        jobs = jobs_factory(["10.10.10.10:9093", "11.11.11.11:9093", "app.example.com:9093"])
+
+        # WHEN the jobs are processed
+        expanded = PrometheusConfig.expand_wildcard_targets_into_individual_jobs(
+            jobs, hosts, self.topology
+        )
+
+        # THEN each unit address gets its own job with the matching juju_unit
+        # AND the unmatched target is kept in a single job without juju_unit
+        by_name = {job["job_name"]: job for job in expanded}
+        self.assertEqual(set(by_name), {"job-0", "job-1", "job"})
+        self.assertEqual(by_name["job-0"]["static_configs"][0]["targets"], ["10.10.10.10:9093"])
+        self.assertEqual(by_name["job-0"]["static_configs"][0]["labels"]["juju_unit"], "unit/0")
+        self.assertEqual(by_name["job-1"]["static_configs"][0]["targets"], ["11.11.11.11:9093"])
+        self.assertEqual(by_name["job-1"]["static_configs"][0]["labels"]["juju_unit"], "unit/1")
+        self.assertEqual(by_name["job"]["static_configs"][0]["targets"], ["app.example.com:9093"])
+        self.assertNotIn("juju_unit", by_name["job"]["static_configs"][0]["labels"])
 
 
 class TestWildcardExpansionWithPathPrefix(unittest.TestCase):
