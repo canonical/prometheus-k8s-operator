@@ -40,17 +40,17 @@ class TestFunctions(unittest.TestCase):
         jobs_original = copy.deepcopy(jobs)
         expected = [
             {
-                "job_name": "job0_6f9f1c305506707b952aef3885fa099fe36158f6359b8a06634068270645aefd",
+                "job_name": "job0_9678a0e95d783e70f38588762d71c016c6ab008669a696d453049f9f0af4623d",
                 "scrape_interval": "5s",
                 "static_configs": [{"targets": ["localhost:9090"]}],
             },
             {
-                "job_name": "job0_c651cf3a8cd1b85abc0cf7620e058b87ef43e2296d1520328ce5a796e9b20993",
+                "job_name": "job0_cb103bbba6a9a535e1704dd94c662e3d93c1f6ce84cdfb8f810de5c97f0e4f6d",
                 "scrape_interval": "10s",
                 "static_configs": [{"targets": ["localhost:9090"]}],
             },
             {
-                "job_name": "job0_546b5bbb56e719d894b0a557975e0926ed093ea547c87051595d953122d2a7d6",
+                "job_name": "job0_fbfa1a15d404c807af4fcb6d1af03027b0a777b173b9ba40ced9ec5e1f360019",
                 "scrape_interval": "5s",
                 "static_configs": [{"targets": ["localhost:9091"]}],
             },
@@ -63,3 +63,28 @@ class TestFunctions(unittest.TestCase):
         self.assertTrue(len(deepdiff.DeepDiff(_dedupe_job_names(jobs), expected)) == 0)
         # Make sure the function does not modify its argument
         self.assertEqual(jobs, jobs_original)
+
+    def test_dedupe_job_names_ignores_dict_key_order(self):
+        """Identical jobs must hash the same however their keys happen to be ordered.
+
+        The hash is appended to duplicate job names, so if it depended on dict key
+        order, the same job could be named differently between hooks and churn the
+        rendered config.
+        """
+        job_a = {
+            "job_name": "job0",
+            "static_configs": [{"targets": ["localhost:9090"]}],
+            "scrape_interval": "5s",
+        }
+        job_b = {
+            "scrape_interval": "5s",
+            "job_name": "job0",
+            "static_configs": [{"targets": ["localhost:9090"]}],
+        }
+
+        result = _dedupe_job_names([job_a, job_b])
+
+        # THEN the two same-content jobs collapse into one, with a stable name
+        self.assertEqual(len(result), 1)
+        self.assertTrue(result[0]["job_name"].startswith("job0_"))
+        self.assertEqual(result, _dedupe_job_names([job_b, job_a]))
