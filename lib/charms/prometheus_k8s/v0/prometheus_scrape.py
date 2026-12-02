@@ -1499,7 +1499,7 @@ def _dedupe_job_names(jobs: List[dict]):
     for key in jobs_dict:
         if len(jobs_dict[key]) > 1:
             for job in jobs_dict[key]:
-                job_json = json.dumps(job)
+                job_json = json.dumps(job, sort_keys=True)
                 hashed = hashlib.sha256(job_json.encode()).hexdigest()
                 job["job_name"] = "{}_{}".format(job["job_name"], hashed)
     new_jobs = []
@@ -1511,7 +1511,7 @@ def _dedupe_job_names(jobs: List[dict]):
     deduped_jobs = []
     seen = []
     for job in new_jobs:
-        job_json = json.dumps(job)
+        job_json = json.dumps(job, sort_keys=True)
         hashed = hashlib.sha256(job_json.encode()).hexdigest()
         if hashed in seen:
             continue

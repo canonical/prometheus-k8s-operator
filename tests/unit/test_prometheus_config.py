@@ -412,16 +412,16 @@ class TestNonWildcardExpansionWithTopology(unittest.TestCase):
         self.assertEqual(job["static_configs"][0]["labels"]["juju_unit"], "unit/0")
 
     def test_non_wildcard_target_on_address_shared_by_several_units_has_no_juju_unit_label(self):
-        # GIVEN several units publishing the same address (e.g. a provider using an
-        # ingress or k8s service URL as external_url)
+        # GIVEN several units publishing the same address and path (e.g. a provider using
+        # an app-level ingress whose URL is `http://host/model-uuid-app` as external_url)
         units = ["unit/0", "unit/1", "unit/2"]
-        # AND a job targeting that shared address
+        # AND a job targeting that shared, ingressed address
         jobs = jobs_factory(["app.example.com:3200"])
 
         expanded_per_ordering = []
         for ordering in itertools.permutations(units):
             hosts: dict[str, tuple[str, str, str]] = dict.fromkeys(
-                ordering, ("app.example.com", "", "")
+                ordering, ("app.example.com", "/model-uuid-app", "")
             )
 
             # WHEN the jobs are processed
@@ -435,6 +435,9 @@ class TestNonWildcardExpansionWithTopology(unittest.TestCase):
             self.assertEqual(job["job_name"], "job")
             self.assertNotIn("juju_unit", job["static_configs"][0]["labels"])
             self.assertEqual(job["relabel_configs"], [PrometheusConfig.topology_relabel_config])
+            # AND the shared path prefix is not applied (the pre-#782 behaviour); pinned
+            # here because for an ingress the prefix may be required to route.
+            self.assertEqual(job["metrics_path"], "/metrics")
             expanded_per_ordering.append(expanded)
 
         # AND the result does not depend on the order of the units
