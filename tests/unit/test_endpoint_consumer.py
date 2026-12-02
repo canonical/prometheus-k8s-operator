@@ -1,6 +1,7 @@
 # Copyright 2020 Canonical Ltd.
 # See LICENSE file for licensing details.
 
+import itertools
 import json
 import logging
 import unittest
@@ -744,3 +745,140 @@ class TestWildcardTargetsWithMutliunitProvider(unittest.TestCase):
         jobs = self.harness.charm.prometheus_consumer.jobs()
         paths = sorted([jobs[0]["metrics_path"], jobs[1]["metrics_path"]])
         self.assertEqual(paths, ["/model-app-0/custom-path", "/model-app-1/custom-path"])
+
+
+class TestScrapeJobsAreIndependentOfUnitOrder(unittest.TestCase):
+    """The rendered scrape jobs must not depend on the (arbitrary) iteration order of units."""
+
+    UNITS = ["remote-app/0", "remote-app/1", "remote-app/2"]
+
+    def setUp(self):
+        metadata_file = open(PROJECT_DIR / "charmcraft.yaml")
+        self.harness = Harness(EndpointConsumerCharm, meta=metadata_file)
+        self.addCleanup(self.harness.cleanup)
+        self.harness.begin()
+
+        self.rel_id = self.harness.add_relation(RELATION_NAME, "remote-app")
+        for unit in self.UNITS:
+            self.harness.add_relation_unit(self.rel_id, unit)
+
+    def set_relation_data(self, unit_address, rel_id=None, app_name="remote-app", units=None):
+        rel_id = self.rel_id if rel_id is None else rel_id
+        units = self.UNITS if units is None else units
+        jobs = [
+            {"job_name": "fqdn", "static_configs": [{"targets": ["app.example.com:3200"]}]},
+            {"job_name": "wildcard", "static_configs": [{"targets": ["*:9100"]}]},
+        ]
+        self.harness.update_relation_data(
+            rel_id,
+            app_name,
+            {
+                "scrape_metadata": json.dumps(
+                    {
+                        "model": "provider-model",
+                        "model_uuid": "ac2bcddf-4c37-42d4-8ac6-5e7f922c2437",
+                        "application": app_name,
+                        "charm_name": "some-provider",
+                    }
+                ),
+                "scrape_jobs": json.dumps(jobs),
+            },
+        )
+        for unit in units:
+            self.harness.update_relation_data(
+                rel_id,
+                unit,
+                {
+                    "prometheus_scrape_unit_address": unit_address(unit),
+                    "prometheus_scrape_unit_name": unit,
+                },
+            )
+
+    def outputs_per_unit_ordering(self):
+        """Return (relation hosts, jobs) for every possible iteration order of the units."""
+        consumer = self.harness.charm.prometheus_consumer
+        relation = self.harness.model.get_relation(RELATION_NAME, self.rel_id)
+        assert relation
+        units = sorted(relation.units, key=lambda u: u.name)
+        outputs = []
+        for ordering in itertools.permutations(units):
+            # `relation.units` is a set: emulate the different orders it can be iterated in.
+            relation.units = list(ordering)  # type: ignore[assignment]
+            hosts = consumer._relation_hosts(relation)
+            outputs.append((list(hosts.items()), consumer.jobs()))
+        return outputs
+
+    def test_shared_unit_address_is_not_attributed_to_an_arbitrary_unit(self):
+        # GIVEN all units publish the same address (e.g. provider configured with external_url)
+        self.set_relation_data(unit_address=lambda _: "app.example.com")
+
+        outputs = self.outputs_per_unit_ordering()
+
+        # THEN hosts and jobs are identical regardless of unit iteration order
+        for output in outputs[1:]:
+            self.assertEqual(output, outputs[0])
+
+        hosts, jobs = outputs[0]
+        self.assertEqual([unit for unit, _ in hosts], self.UNITS)
+
+        # AND the fully-qualified target on the shared address is a single job without juju_unit
+        fqdn_jobs = [job for job in jobs if job["job_name"].endswith("_fqdn")]
+        self.assertEqual(len(fqdn_jobs), 1)
+        self.assertEqual(fqdn_jobs[0]["static_configs"][0]["targets"], ["app.example.com:3200"])
+        self.assertNotIn("juju_unit", fqdn_jobs[0]["static_configs"][0]["labels"])
+
+        # AND wildcard jobs are still expanded per unit, in unit order
+        wildcard_units = [
+            job["static_configs"][0]["labels"]["juju_unit"]
+            for job in jobs
+            if "_wildcard" in job["job_name"]
+        ]
+        self.assertEqual(wildcard_units, self.UNITS)
+
+    def test_distinct_unit_addresses_are_attributed_to_their_unit(self):
+        # GIVEN only remote-app/1 publishes the address of the fully-qualified target
+        addresses = {
+            "remote-app/0": "10.0.0.10",
+            "remote-app/1": "app.example.com",
+            "remote-app/2": "10.0.0.12",
+        }
+        self.set_relation_data(unit_address=addresses.__getitem__)
+
+        outputs = self.outputs_per_unit_ordering()
+
+        # THEN jobs are identical regardless of unit iteration order
+        for output in outputs[1:]:
+            self.assertEqual(output, outputs[0])
+
+        # AND the fully-qualified target gets a per-unit job with that unit's juju_unit
+        _, jobs = outputs[0]
+        fqdn_jobs = [job for job in jobs if job["job_name"].endswith("_fqdn-1")]
+        self.assertEqual(len(fqdn_jobs), 1)
+        self.assertEqual(fqdn_jobs[0]["static_configs"][0]["labels"]["juju_unit"], "remote-app/1")
+
+    def test_jobs_are_stable_under_relation_iteration_order(self):
+        # GIVEN the first metrics-endpoint relation plus a second one
+        self.set_relation_data(unit_address=lambda unit: f"10.0.0.{unit[-1]}")
+        second = self.harness.add_relation(RELATION_NAME, "other-app")
+        self.harness.add_relation_unit(second, "other-app/0")
+        self.set_relation_data(
+            unit_address=lambda _: "10.0.0.9",
+            rel_id=second,
+            app_name="other-app",
+            units=["other-app/0"],
+        )
+
+        # WHEN jobs() is called with model.relations iterated in either order
+        # (`model.relations[name]` is a list whose order Juju controls)
+        relations = self.harness.model.relations
+        cached = list(relations[RELATION_NAME])
+        try:
+            relations._data[RELATION_NAME] = list(cached)
+            forward = self.harness.charm.prometheus_consumer.jobs()
+            relations._data[RELATION_NAME] = list(reversed(cached))
+            backward = self.harness.charm.prometheus_consumer.jobs()
+        finally:
+            relations._data[RELATION_NAME] = cached
+
+        # THEN the jobs are identical: they are ordered by relation id, not iteration order
+        self.assertEqual(forward, backward)
