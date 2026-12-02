@@ -1499,9 +1499,6 @@ def _dedupe_job_names(jobs: List[dict]):
     for key in jobs_dict:
         if len(jobs_dict[key]) > 1:
             for job in jobs_dict[key]:
-                # Sort keys so the hash (and therefore the job name) depends only on the
-                # job's contents, not on the order in which a provider happened to build
-                # the dict.
                 job_json = json.dumps(job, sort_keys=True)
                 hashed = hashlib.sha256(job_json.encode()).hexdigest()
                 job["job_name"] = "{}_{}".format(job["job_name"], hashed)
@@ -1514,7 +1511,6 @@ def _dedupe_job_names(jobs: List[dict]):
     deduped_jobs = []
     seen = []
     for job in new_jobs:
-        # Sort keys so that two jobs differing only in dict key order deduplicate.
         job_json = json.dumps(job, sort_keys=True)
         hashed = hashlib.sha256(job_json.encode()).hexdigest()
         if hashed in seen:
