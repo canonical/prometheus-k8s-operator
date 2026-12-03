@@ -335,7 +335,7 @@ import subprocess
 import tempfile
 from collections import defaultdict
 from pathlib import Path
-from typing import Callable, Dict, List, Literal, Optional, Tuple, Union
+from typing import Callable, Dict, List, Literal, Optional, Set, Tuple, Union
 from urllib.parse import urlparse
 
 import yaml
@@ -362,7 +362,7 @@ LIBAPI = 0
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 62
+LIBPATCH = 67
 
 # Version 0.0.53 needed for cosl.rules.generic_alert_groups
 PYDEPS = ["cosl>=0.0.53"]
@@ -486,13 +486,24 @@ class PrometheusConfig:
         The set subtraction ``{addr, fqdn} - {""}`` drops empty strings (absent FQDN,
         e.g. when external_url is set) and deduplicates when addr == fqdn (non-IP
         bind address).
+
+        Identifiers published by more than one unit are ambiguous and are left out of
+        the mapping. This happens, for example, when the provider is configured with an
+        ``external_url`` (ingress or k8s service address): every unit then publishes the
+        same hostname, so a target on that host cannot be attributed to any single unit.
+        Such targets are therefore treated as unmatched (a single job with topology
+        labels but no ``juju_unit``), instead of being attributed to an arbitrary unit.
         """
         if not topology:
             return {}
+        identifier_to_units: Dict[str, Set[str]] = {}
+        for unit_name, (addr, _, fqdn) in hosts.items():
+            for identifier in {addr, fqdn} - {""}:
+                identifier_to_units.setdefault(identifier, set()).add(unit_name)
         return {
-            identifier: unit_name
-            for unit_name, (addr, _, fqdn) in hosts.items()
-            for identifier in {addr, fqdn} - {""}
+            identifier: next(iter(unit_names))
+            for identifier, unit_names in identifier_to_units.items()
+            if len(unit_names) == 1
         }
 
     @staticmethod
@@ -602,7 +613,9 @@ class PrometheusConfig:
         whose address matches a known unit are expanded into a per-unit job (with
         ``juju_unit`` when ``topology`` is provided), mirroring the wildcard behaviour.
         Targets with no match (e.g. external services) are kept in a single job without
-        ``juju_unit``, preserving the previous behaviour.
+        ``juju_unit``, preserving the previous behaviour. Targets whose address is shared
+        by several units (e.g. an ingress or k8s service hostname published by every unit
+        of a provider using ``external_url``) are ambiguous and are treated as unmatched.
 
         Args:
             scrape_jobs: list of scrape jobs.
@@ -1046,7 +1059,9 @@ class MetricsEndpointConsumer(Object):
         """
         scrape_jobs = []
 
-        for relation in self._charm.model.relations[self._relation_name]:
+        # Sort relations so that the order of the returned jobs is stable across hooks.
+        relations = sorted(self._charm.model.relations[self._relation_name], key=lambda r: r.id)
+        for relation in relations:
             static_scrape_jobs = self._static_scrape_config(relation)
             if static_scrape_jobs:
                 # Duplicate job names will cause validate_scrape_jobs to fail.
@@ -1055,11 +1070,16 @@ class MetricsEndpointConsumer(Object):
                 try:
                     _validate_scrape_jobs(static_scrape_jobs)
                 except subprocess.CalledProcessError as e:
+                    logger.error(f"Invalid scrape job file: {e}")
                     if self._charm.unit.is_leader():
                         data = json.loads(relation.data[self._charm.app].get("event", "{}"))
                         data["scrape_job_errors"] = str(e)
                         relation.data[self._charm.app]["event"] = json.dumps(data)
                 else:
+                    if self._charm.unit.is_leader():
+                        data = json.loads(relation.data[self._charm.app].get("event", "{}"))
+                        data.pop("scrape_job_errors", None)
+                        relation.data[self._charm.app]["event"] = json.dumps(data)
                     scrape_jobs.extend(static_scrape_jobs)
 
         scrape_jobs = _dedupe_job_names(scrape_jobs)
@@ -1315,10 +1335,13 @@ class MetricsEndpointConsumer(Object):
             A dict mapping each unit name to a ``(address, path, fqdn)`` tuple. The
             ``fqdn`` element may be an empty string when the FQDN is not known. When
             present, it may either be distinct from, or equal to ``address``. For
-            example, when the unit address itself is already a hostname.
+            example, when the unit address itself is already a hostname. Units are
+            iterated in name order, so the returned dict is ordered deterministically.
         """
         hosts = {}
-        for unit in relation.units:
+        # `relation.units` is a set whose iteration order varies between hook invocations;
+        # sort it so that the generated scrape jobs are stable.
+        for unit in sorted(relation.units, key=lambda u: u.name):
             if not (unit_databag := relation.data.get(unit)):
                 continue
 
@@ -1357,6 +1380,65 @@ class MetricsEndpointConsumer(Object):
             parts = [target, "80"]
 
         return parts
+
+    def has_invalid_scrape_jobs(self) -> bool:
+        """Check whether any relation reported invalid scrape jobs.
+
+        Validation errors, written to relation app data by this consumer
+        (see :meth:`jobs`), are read back to determine whether the relationship
+        currently carries an invalid scrape job.
+
+        Returns:
+            True if any related metrics provider reported scrape job validation
+            errors, False otherwise.
+        """
+        return self._has_relation_error("scrape_job_errors", "Scrape job validation error")
+
+    def has_invalid_alert_rules(self) -> bool:
+        """Check whether any relation reported invalid alert rules.
+
+        Validation errors, written to relation app data by this consumer
+        (see :attr:`alerts`), are read back to determine whether the relationship
+        currently carries invalid alert rules.
+
+        Returns:
+            True if any related metrics provider reported alert rule validation
+            errors, False otherwise.
+        """
+        return self._has_relation_error("errors", "Alert rule validation error")
+
+    def _has_relation_error(self, error_key: str, error_label: str) -> bool:
+        """Check whether any relation reported the given validation error.
+
+        Args:
+            error_key: the relation app data key that holds the validation error,
+                i.e. "scrape_job_errors" or "errors".
+            error_label: a human readable description of the validation error
+                type, used for logging, e.g. "Scrape job validation error".
+
+        Returns:
+            True if any related metrics provider reported the validation error,
+            False otherwise.
+        """
+        if not self._charm.unit.is_leader():
+            return False
+
+        for relation in self._charm.model.relations.get(self._relation_name, []):
+            app_data = relation.data.get(self._charm.app)
+            if not app_data:
+                continue
+
+            event_raw = app_data.get("event", "{}")
+            try:
+                event_data = json.loads(event_raw)
+            except (json.JSONDecodeError, TypeError):
+                continue
+
+            if error_msg := event_data.get(error_key):
+                logger.error("%s on relation %s: %s", error_label, relation.id, error_msg)
+                return True
+
+        return False
 
 
 def _validate_scrape_jobs(jobs: list) -> bool:
@@ -1417,7 +1499,7 @@ def _dedupe_job_names(jobs: List[dict]):
     for key in jobs_dict:
         if len(jobs_dict[key]) > 1:
             for job in jobs_dict[key]:
-                job_json = json.dumps(job)
+                job_json = json.dumps(job, sort_keys=True)
                 hashed = hashlib.sha256(job_json.encode()).hexdigest()
                 job["job_name"] = "{}_{}".format(job["job_name"], hashed)
     new_jobs = []
@@ -1429,7 +1511,7 @@ def _dedupe_job_names(jobs: List[dict]):
     deduped_jobs = []
     seen = []
     for job in new_jobs:
-        job_json = json.dumps(job)
+        job_json = json.dumps(job, sort_keys=True)
         hashed = hashlib.sha256(job_json.encode()).hexdigest()
         if hashed in seen:
             continue
@@ -1666,6 +1748,9 @@ class MetricsEndpointProvider(Object):
         else:
             if not isinstance(refresh_event, list):
                 refresh_event = [refresh_event]
+
+        # If there is no leader during relation_joined we will still need to set alert rules.
+        self.framework.observe(self._charm.on.leader_elected, self.set_scrape_job_spec)
 
         self.framework.observe(events.relation_joined, self.set_scrape_job_spec)
         for ev in refresh_event:
