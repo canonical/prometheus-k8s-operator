@@ -239,7 +239,7 @@ LIBAPI = 1
 
 # Increment this PATCH version before using `charmcraft publish-lib` or reset
 # to 0 if you are raising the major API version
-LIBPATCH = 1
+LIBPATCH = 2
 
 logger = logging.getLogger(__name__)
 
@@ -777,6 +777,11 @@ class GrafanaSourceConsumer(Object):
         To ensure the Grafana datastore is updated when stale datasources exist, we compare the old
         sources to the new ones. Any old sources which do not exist in the new sources are
         scheduled for deletion in addition to any other sources already scheduled for deletion.
+
+        Every relation in the old sources is compared, not only those in the new sources: a
+        relation with no datasource address at all (e.g. every unit cleared its
+        `grafana_source_host` before the app-level address was published) is absent from
+        `new_sources`, and all of its old sources are stale.
         """
         old_sources = self.get_peer_data("sources")
         old_to_delete = self.get_peer_data("sources_to_delete")
@@ -787,17 +792,16 @@ class GrafanaSourceConsumer(Object):
         if not old_sources:
             return new_to_delete
 
-        for rel_id in new_sources:
-            old_source_names = (
-                [something["source_name"] for something in old_sources[str(rel_id)]]
-                if str(rel_id) in old_sources
-                else []
-            )
-            new_source_names = [something["source_name"] for something in new_sources[rel_id]]
-            new_to_delete_for_rel = [
-                name for name in old_source_names if name not in new_source_names
-            ]
-            new_to_delete.extend(new_to_delete_for_rel)
+        new_names_by_rel = {
+            str(rel_id): {source["source_name"] for source in sources}
+            for rel_id, sources in new_sources.items()
+        }
+        for rel_id, old_rel_sources in old_sources.items():
+            new_names = new_names_by_rel.get(str(rel_id), set())
+            for source in old_rel_sources:
+                name = source["source_name"]
+                if name not in new_names and name not in new_to_delete:
+                    new_to_delete.append(name)
 
         return new_to_delete
 
