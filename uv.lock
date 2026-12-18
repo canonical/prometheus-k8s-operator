@@ -312,6 +312,19 @@ wheels = [
 ]
 
 [[package]]
+name = "charmlibs-interfaces-certificate-transfer"
+version = "1.1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "ops" },
+    { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/21/74/ae61871caa2f1d361e85089218e3a2ebd94328143ef671450196c8064b8f/charmlibs_interfaces_certificate_transfer-1.1.1.tar.gz", hash = "sha256:34e99aa291e1b4585d8fa12255af401f9a496835140064707c7d166e2540ffa0", size = 45810, upload-time = "2026-11-25T12:46:32.888Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/59/d5/5ee8f11733372e2711dcb0d6468e0b46702793346c9e60b2bc96b1dbcf95/charmlibs_interfaces_certificate_transfer-1.1.1-py3-none-any.whl", hash = "sha256:fdd96e81f5af3d84e6b6612a098e5870dd7460ac3b286346047f44e2cbd76c36", size = 9369, upload-time = "2026-11-25T12:46:31.756Z" },
+]
+
+[[package]]
 name = "charset-normalizer"
 version = "3.5.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1474,6 +1487,7 @@ name = "prometheus-k8s"
 version = "0.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "charmlibs-interfaces-certificate-transfer" },
     { name = "cosl" },
     { name = "cryptography" },
     { name = "httpcore" },
@@ -1521,6 +1535,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'dev'" },
+    { name = "charmlibs-interfaces-certificate-transfer", specifier = ">=1.1.0" },
     { name = "codespell", marker = "extra == 'dev'" },
     { name = "cosl" },
     { name = "coverage", extras = ["toml"], marker = "extra == 'dev'" },
