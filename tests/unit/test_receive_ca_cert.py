@@ -67,3 +67,35 @@ def test_ca_forwarded_over_rel_data(context, prometheus_container):
     assert certs_dir.exists()
     certs = {file.read_text() for file in certs_dir.glob("*.crt")}
     assert certs == {cert2a, cert2b}
+
+
+def test_ca_from_a_v0_provider_is_written_on_the_first_relation_changed(
+    context, prometheus_container
+):
+    # GIVEN a provider that still writes version 0 of the interface: the CA is in its unit
+    # databag, and its app databag is empty (as manual-tls-certificates does when it
+    # publishes before it has seen the requirer's version)
+    ca = "-----BEGIN CERTIFICATE-----\n ... ca ... \n-----END CERTIFICATE-----"
+    relation = Relation(
+        "receive-ca-cert",
+        remote_units_data={
+            0: {
+                "ca": json.dumps(ca),
+                "certificate": json.dumps(ca),
+                "chain": json.dumps([ca]),
+                "version": json.dumps(0),
+            }
+        },
+    )
+    state = State(leader=True, containers={prometheus_container}, relations=[relation])
+
+    # WHEN the relation changes for the first time
+    out = context.run(context.on.relation_changed(relation, remote_unit=0), state)
+
+    # THEN the CA is written to the workload
+    # (the library reads the certificates once to emit certificate_set_updated, and the charm
+    # reads them again in its handler: the second read must not come back empty)
+    container = out.get_container("prometheus")
+    fs = container.get_filesystem(context)
+    certs_dir = fs.joinpath(RECV_CA_CERT_FOLDER_PATH.lstrip("/"))
+    assert {file.read_text() for file in certs_dir.glob("*.crt")} == {ca}

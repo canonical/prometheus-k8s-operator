@@ -9,6 +9,7 @@ dependencies = [
   "ops[tracing]>=3.8.0", # 3.8.0 fixes the "_WebsocketWriter" finalizer warnings (canonical/operator#2547)
   "pyyaml",
   "cosl",
+  "charmlibs-interfaces-certificate_transfer>=1.1.0", # 1.1.0 makes certificate reads repeatable (#897)
   "lightkube>=0.11",
   "lightkube-models>=1.22.0.4",
   "httpx>=0.27",
